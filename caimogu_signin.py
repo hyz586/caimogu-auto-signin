@@ -8,8 +8,10 @@
   python caimogu_signin.py            执行自动签到（源码版默认）
   python caimogu_signin.py --gui      打开图形界面（源码版）
   python caimogu_signin.py --auto     执行自动签到（开机自启后台模式）
-  python caimogu_signin.py --login    配置登录（控制台流程）
+  python caimogu_signin.py --login    配置登录（浏览器手动登录，兜底）
   python caimogu_signin.py --set-ai   设置 Key、接口地址与模型（控制台流程）
+  python caimogu_signin.py --set-creds 设置自动登录的账号密码（DPAPI 加密）
+  python caimogu_signin.py --clear-creds 删除保存的登录凭证
   python caimogu_signin.py --test     测试评论生成效果
   python caimogu_signin.py --help     显示帮助
   exe 双击                           直接打开图形界面（打包版）
@@ -39,7 +41,7 @@ except ImportError:
 #  1. 路径与常量
 # ============================================================
 
-VERSION = "3.6.0"
+VERSION = "3.7.0"
 
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = Path(sys.executable).parent.absolute()
@@ -51,10 +53,14 @@ PATHS = {
     "auth":    SCRIPT_DIR / "auth_state.json",
     "auth_enc": SCRIPT_DIR / "auth_state.enc",
     "api_key_enc": SCRIPT_DIR / "api_key.enc",
+    "creds_enc": SCRIPT_DIR / "creds.enc",
     "replied": SCRIPT_DIR / "replied_posts.json",
     "log":     SCRIPT_DIR / "signin_log.txt",
     "lock":    SCRIPT_DIR / "signin.lock",
 }
+
+# 令牌剩余天数 ≤ 该值时提前自动续登（站点令牌固定 7 天，不会因使用而滚动续期）
+AUTO_LOGIN_THRESHOLD_DAYS = 3
 
 SECURE_MAGIC = b"CMGSEC1"
 SECURE_DESCRIPTION = "caimogu-auto-signin"
@@ -355,6 +361,46 @@ def load_auth_state():
 
 def has_auth_state():
     return PATHS["auth_enc"].exists() or PATHS["auth"].exists()
+
+
+# ============================================================
+#  1.5 登录凭证（账号密码）加密存储
+# ============================================================
+
+def save_creds(account, password):
+    """加密保存登录凭证（账号+密码）
+
+    与 api_key.enc 完全同机制：DPAPI 绑定当前 Windows 用户 + ACL 收紧。
+    绝不写入 config.json。
+    """
+    payload = json.dumps(
+        {"account": (account or "").strip(), "password": password or ""},
+        ensure_ascii=False,
+    )
+    _secure_write_bytes(PATHS["creds_enc"], payload.encode("utf-8"))
+
+
+def load_creds():
+    """读取加密凭证，返回 (account, password)；未配置或解密失败返回 ("", "")"""
+    if not PATHS["creds_enc"].exists():
+        return "", ""
+    try:
+        data = json.loads(_secure_read_bytes(PATHS["creds_enc"]).decode("utf-8"))
+        return data.get("account", ""), data.get("password", "")
+    except Exception as e:
+        logging.getLogger("caimogu").warning("读取加密登录凭证失败: %s", e)
+        return "", ""
+
+
+def has_creds():
+    return PATHS["creds_enc"].exists()
+
+
+def clear_creds():
+    try:
+        PATHS["creds_enc"].unlink(missing_ok=True)
+    except Exception as e:
+        logging.getLogger("caimogu").warning("删除登录凭证失败: %s", e)
 
 
 def _migrate_config_secret(config):
@@ -2834,7 +2880,7 @@ def reply_to_post(page, post_url, config, logger, post_id=None,
         if result is False:
             err = get_visible_error_message(page)
             if "登录" in err or "登陆" in err:
-                logger.error("登录状态已失效！请重新运行 --login 配置登录")
+                logger.error("登录状态已失效！请运行 --set-creds 保存账号密码以自动重登")
                 logger.info("[POST %s] AUTH_EXPIRED -> PENDING_VERIFY", pid)
                 meta["error"] = "auth_expired"
                 record_post_execution(pid, title, "AUTH_EXPIRED", comment=comment,
@@ -2962,7 +3008,11 @@ def verify_existing_comment(page, expected_comment, logger):
 # ============================================================
 
 def setup_login():
-    """首次登录配置：打开浏览器让用户手动登录，保存登录状态"""
+    """兜底登录配置：打开浏览器让用户手动登录，保存登录状态
+
+    主路径是 --set-creds 账号密码自动登录；本函数只服务"账号没设密码 /
+    只能用微信扫码"的场景，以及风控时的人工介入。
+    """
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -2973,8 +3023,12 @@ def setup_login():
         return
 
     print("=" * 50)
-    print("  采蘑菇论坛 - 登录配置")
+    print("  采蘑菇论坛 - 手动登录（兜底）")
     print("=" * 50)
+    print()
+    print("注意：这是兜底路径。如果账号已设置密码，更推荐运行")
+    print("      python caimogu_signin.py --set-creds")
+    print("保存账号密码，令牌到期就能自动重登，不用每周手动登一次。")
     print()
     print("即将打开浏览器，请在浏览器中手动登录采蘑菇论坛。")
     print("登录成功后，回到这里按回车键保存登录状态。")
@@ -2999,13 +3053,210 @@ def setup_login():
             print("[成功] 登录状态已加密保存到: %s" % PATHS["auth_enc"])
             print()
             print("配置完成！接下来你可以：")
-            print("  1. 运行 启动签到.bat 手动测试签到")
-            print("  2. 运行 设置开机自启.bat 设置开机自启动")
+            print("  1. 运行 python caimogu_signin.py 手动测试签到")
+            print("  2. 运行 python caimogu_signin.py --set-creds 保存账号密码，"
+                  "以后自动重登")
+            print("  3. 双击 打开主界面.bat 使用图形界面")
             print()
         finally:
             context.close()
             browser.close()
     input("按回车键退出...")
+
+
+def _element_is_visible(page, selector):
+    """判断元素存在且真实可见（用于识别动态加载的图形验证码）"""
+    try:
+        el = page.query_selector(selector)
+        if not el:
+            return False
+        return bool(page.evaluate(
+            """(s) => {
+                const e = document.querySelector(s);
+                if (!e) return false;
+                const st = getComputedStyle(e);
+                const r = e.getBoundingClientRect();
+                return st.display !== 'none' && st.visibility !== 'hidden'
+                       && r.width > 0 && r.height > 0;
+            }""", selector))
+    except Exception:
+        return False
+
+
+def _login_error_text(page):
+    """读取登录页可见的错误提示（SweetAlert / toast / 内联错误）"""
+    try:
+        return page.evaluate(
+            """() => {
+                const sels = [
+                    '.swal2-container .swal2-title',
+                    '.swal2-container .swal2-html-container',
+                    '.toast-error', '.alert-error', '.msg-error',
+                    '.error', '.layui-layer-content',
+                ];
+                for (const s of sels) {
+                    for (const e of document.querySelectorAll(s)) {
+                        const t = (e.innerText || '').trim();
+                        if (!t) continue;
+                        const st = getComputedStyle(e);
+                        const r = e.getBoundingClientRect();
+                        if (st.display !== 'none' && r.width > 0) return t.slice(0, 200);
+                    }
+                }
+                return '';
+            }""")
+    except Exception:
+        return ""
+
+
+def auto_login(context, account, password, logger):
+    """用保存的账号密码自动登录（V3.7.0）
+
+    返回 (ok, msg)：
+      ok=True               登录成功，context.storage_state() 已由调用方保存
+      ok=False, msg=...     失败原因；msg == "captcha" 表示站点要求图形验证码
+
+    安全约束：
+      - 单次调用只尝试一次，绝不循环重试，避免触发站点风控
+      - 出现图形验证码立即放弃，转人工
+      - 全程复用 create_context 的随机 viewport / UA
+    """
+    if not account or not password:
+        return False, "no_creds"
+
+    page = None
+    try:
+        page = context.new_page()
+        logger.info("令牌即将过期，尝试使用保存的账号自动登录")
+        if not goto_with_retry(page, "https://www.caimogu.cc/login.html",
+                               logger, timeout=45000, retries=1):
+            return False, "login_page_load_failed"
+
+        # 切到「手机号 / 账号 登录」tab（默认展示的是微信快速登录）
+        switched = False
+        try:
+            page.click(".switch-login", timeout=5000)
+            switched = True
+        except Exception:
+            # 兜底：按文本找
+            try:
+                page.click('text=手机号 / 账号 登录', timeout=5000)
+                switched = True
+            except Exception:
+                pass
+        if not switched:
+            logger.warning("未找到账号登录入口，放弃自动登录")
+            return False, "switch_login_not_found"
+
+        page.wait_for_timeout(1500)
+
+        # 站点风控兜底：动态加载出图形验证码就立即停手
+        if _element_is_visible(page, 'input[name=verifycode]') \
+                or _element_is_visible(page, '.img-verifycode'):
+            logger.warning("登录页出现图形验证码，放弃自动登录（转人工）")
+            return False, "captcha"
+
+        acc = page.query_selector('input[name=account]')
+        pwd = page.query_selector('input[name=password]')
+        if not acc or not pwd:
+            logger.warning("账号密码输入框未找到，放弃自动登录")
+            return False, "form_not_found"
+
+        acc.fill(account)
+        pwd.fill(password)
+        page.wait_for_timeout(300)
+
+        # 提交前再查一次验证码（填表过程可能触发风控加载）
+        if _element_is_visible(page, 'input[name=verifycode]') \
+                or _element_is_visible(page, '.img-verifycode'):
+            logger.warning("登录页出现图形验证码，放弃自动登录（转人工）")
+            return False, "captcha"
+
+        submit = None
+        for sel in ('.btn-login', '.btn-login.btn-primary',
+                    'button:has-text("登录")'):
+            try:
+                el = page.query_selector(sel)
+                if el and el.is_visible():
+                    submit = el
+                    break
+            except Exception:
+                continue
+        if submit is None:
+            logger.warning("未找到登录按钮，放弃自动登录")
+            return False, "submit_not_found"
+
+        submit.click()
+        logger.info("已提交账号密码，等待登录结果...")
+
+        # 等待跳转到 redirect（成功标志）或错误提示出现
+        deadline = time.time() + 25
+        ok = False
+        while time.time() < deadline:
+            page.wait_for_timeout(1000)
+            url = getattr(page, "url", "")
+            if "/login/redirect" in url or "/login.html" not in url:
+                ok = True
+                break
+            err = _login_error_text(page)
+            if err:
+                logger.warning("自动登录被拒绝: %s", err)
+                return False, "login_rejected: %s" % err
+        if not ok:
+            logger.warning("自动登录等待超时，未观察到跳转")
+            return False, "login_timeout"
+
+        # 成功跳转后再确认一次登录态，避免"跳转了但会话没建立"。
+        # 注意：必须用当前 context 的实际 cookie 校验，不能读文件里的旧状态
+        # （此时新登录态还没落盘，读文件会拿到已过期的令牌而误判失败）。
+        page.wait_for_timeout(2000)
+        fresh_state = context.storage_state()
+        if not check_login_status(page, logger, fresh_state):
+            logger.warning("自动登录后登录态校验未通过")
+            return False, "verify_failed"
+
+        logger.info("账号密码自动登录成功")
+        return True, "ok"
+
+    except Exception as e:
+        logger.warning("自动登录异常: %s", e)
+        return False, "exception: %s" % e
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
+def try_auto_login(logger, config, reason):
+    """统一的自动登录入口：有凭证就试一次，结果统一记日志
+
+    返回 True 表示登录成功（调用方应重新读取 auth_state 继续流程）。
+    只在这里做，保证"单次运行最多自动登录一次"的熔断语义。
+    """
+    if not has_creds():
+        logger.info("未保存登录凭证，跳过自动登录（%s）", reason)
+        return False
+    account, password = load_creds()
+    if not account or not password:
+        logger.info("登录凭证为空，跳过自动登录（%s）", reason)
+        return False
+
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as p:
+        browser, context = create_context(p, headless=config.get("headless", True))
+        try:
+            ok, msg = auto_login(context, account, password, logger)
+            if not ok:
+                return False
+            state = context.storage_state()
+            save_auth_state(state)
+            logger.info("自动登录态已加密保存到: %s", PATHS["auth_enc"])
+            return True
+        finally:
+            context.close()
+            browser.close()
 
 
 def check_token_expiry_local(state):
@@ -3087,10 +3338,10 @@ def show_notification(title, message):
 
 
 def _relogin_hint():
-    """重新登录指引：exe 版引导打开界面，源码版给出命令行"""
+    """重新登录指引：有凭证时引导自动重登，否则给出人工入口"""
     if getattr(sys, "frozen", False):
-        return "请双击本程序打开主界面，点击【配置登录】重新登录"
-    return "请运行：\npython caimogu_signin.py --login"
+        return "请双击本程序打开主界面，点击【登录设置】重新登录"
+    return "请运行：\npython caimogu_signin.py --set-creds"
 
 
 def maybe_remind_token_expiry(exp_time, logger):
@@ -3113,11 +3364,19 @@ def maybe_remind_token_expiry(exp_time, logger):
         pass
     logger.warning("登录令牌将在 %d 天后过期（%s），已弹窗提醒",
                    days_left, exp_time.strftime('%Y-%m-%d %H:%M'))
-    show_notification(
-        "采蘑菇签到 - 登录即将过期",
-        "登录令牌将在 %d 天后过期（%s）。\n\n"
-        "请抽空重新登录一次，避免到期当天签到失败。" % (
-            days_left, exp_time.strftime('%m月%d日 %H:%M')))
+    if has_creds():
+        show_notification(
+            "采蘑菇签到 - 登录即将过期",
+            "登录令牌将在 %d 天后过期（%s）。\n\n"
+            "已保存账号密码，下次运行会自动重新登录，无需处理。" % (
+                days_left, exp_time.strftime('%m月%d日 %H:%M')))
+    else:
+        show_notification(
+            "采蘑菇签到 - 登录即将过期",
+            "登录令牌将在 %d 天后过期（%s）。\n\n"
+            "建议运行 python caimogu_signin.py --set-creds 保存账号密码，"
+            "之后到期可自动重登；否则请在【登录设置】里手动登录一次。" % (
+                days_left, exp_time.strftime('%m月%d日 %H:%M')))
 
 
 def run_signin():
@@ -3132,24 +3391,45 @@ def run_signin():
 
     if not has_auth_state():
         logger.error("未找到登录状态文件！请先配置登录。")
-        logger.error("请运行: python caimogu_signin.py --login")
+        logger.error("请运行: python caimogu_signin.py --set-creds 保存账号密码")
         return
 
     # V3.6.0：本地预检令牌，已过期则直接退出，不再白启动浏览器（省约 40 秒）；
     # 临期（≤2 天）则弹窗提醒，每天一次。
+    # V3.7.0：过期或临期（≤AUTO_LOGIN_THRESHOLD_DAYS 天）时，若保存了账号密码
+    # 则先自动登录一次，成功即继续本次签到；失败再走原有的人工提示。
     auth_state0 = load_auth_state()
+    auto_login_needed = False
+    auto_login_reason = ""
     if auth_state0:
         tk_status, tk_exp = check_token_expiry_local(auth_state0)
         if tk_status == "expired":
             logger.error("登录令牌(cmg_token)已于 %s 过期", tk_exp.strftime('%Y-%m-%d %H:%M'))
-            logger.error("登录状态已失效！请重新配置登录。")
-            logger.error("请运行: python caimogu_signin.py --login")
-            show_notification("采蘑菇签到失败",
-                              "登录令牌已于 %s 过期。\n\n%s" % (
-                                  tk_exp.strftime('%Y-%m-%d %H:%M'), _relogin_hint()))
-            return
-        if tk_status == "ok" and tk_exp:
+            auto_login_needed = True
+            auto_login_reason = "令牌已过期"
+        elif tk_status == "ok" and tk_exp:
+            days_left = (tk_exp - datetime.now()).days
             maybe_remind_token_expiry(tk_exp, logger)
+            if days_left <= AUTO_LOGIN_THRESHOLD_DAYS:
+                auto_login_needed = True
+                auto_login_reason = "令牌剩余 %d 天" % days_left
+
+    if auto_login_needed:
+        try:
+            relogin_ok = try_auto_login(logger, config, auto_login_reason)
+        except Exception as e:
+            logger.warning("自动登录流程异常: %s", e)
+            relogin_ok = False
+        if relogin_ok:
+            logger.info("自动登录成功，继续本次签到")
+            auth_state0 = load_auth_state()
+        else:
+            logger.error("自动登录未成功，请重新配置登录。")
+            logger.error("请运行: python caimogu_signin.py --set-creds 保存账号密码")
+            show_notification("采蘑菇签到失败",
+                              "%s，自动登录未成功。\n\n%s" % (
+                                  auto_login_reason, _relogin_hint()))
+            return
 
     try:
         from playwright.sync_api import sync_playwright
@@ -3192,7 +3472,7 @@ def _run_signin_locked(logger, config, reply_count, headless, already_count, rem
     auth_state = load_auth_state()
     if not auth_state:
         logger.error("登录状态读取失败或不存在，请重新配置登录。")
-        logger.error("请运行: python caimogu_signin.py --login")
+        logger.error("请运行: python caimogu_signin.py --set-creds 保存账号密码")
         show_notification("采蘑菇签到失败", "登录状态读取失败或不存在。\n\n" + _relogin_hint())
         return
 
@@ -3205,10 +3485,36 @@ def _run_signin_locked(logger, config, reply_count, headless, already_count, rem
             page = context.new_page()
 
             if not check_login_status(page, logger, auth_state):
-                logger.error("登录状态已失效！请重新配置登录。")
-                logger.error("请运行: python caimogu_signin.py --login")
-                show_notification("采蘑菇签到失败", "登录状态已失效！\n\n" + _relogin_hint())
-                return
+                # V3.7.0：服务端判定失效（本地令牌看着没过期但服务端已踢）时，
+                # 也尝试一次自动登录。try_auto_login 内部自带"单次运行最多一次"
+                # 的熔断标记，这里失败就直接转人工。
+                logger.warning("服务端登录校验未通过，尝试一次自动登录")
+                account, password = load_creds()
+                if account and password:
+                    ok, msg = auto_login(context, account, password, logger)
+                    if ok:
+                        state = context.storage_state()
+                        save_auth_state(state)
+                        logger.info("自动登录态已加密保存，用新会话继续签到")
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+                        page = context.new_page()
+                        auth_state = state
+                    else:
+                        logger.error("自动登录未成功（%s），请重新配置登录。", msg)
+                        logger.error("请运行: python caimogu_signin.py --set-creds 保存账号密码")
+                        show_notification(
+                            "采蘑菇签到失败",
+                            "登录状态已失效，自动登录也未成功（%s）。\n\n%s" % (
+                                msg, _relogin_hint()))
+                        return
+                else:
+                    logger.error("登录状态已失效！请重新配置登录。")
+                    logger.error("请运行: python caimogu_signin.py --set-creds 保存账号密码")
+                    show_notification("采蘑菇签到失败", "登录状态已失效！\n\n" + _relogin_hint())
+                    return
 
             logger.info("登录状态有效")
             login_ok = True
@@ -3305,7 +3611,7 @@ def _run_signin_locked(logger, config, reply_count, headless, already_count, rem
                     prior_attempts=prior_attempts, previous_status=prior_status)
 
                 if result == "AUTH_EXPIRED":
-                    logger.error("登录已过期，帖子已转入待验证；请重新运行 --login 配置登录后再次签到")
+                    logger.error("登录已过期，帖子已转入待验证；请运行 --set-creds 保存账号密码后再次签到")
                     # reply_to_post 内已通过 mark_pending_verify 落盘，这里同步本地缓存
                     unknown_posts = get_unknown_posts()
                     auth_expired = True
@@ -3429,8 +3735,10 @@ def show_help():
     print("  python caimogu_signin.py            执行自动签到（源码版默认）")
     print("  python caimogu_signin.py --gui      打开图形界面")
     print("  python caimogu_signin.py --auto     执行自动签到（开机自启后台模式）")
-    print("  python caimogu_signin.py --login    配置登录（控制台流程）")
+    print("  python caimogu_signin.py --login    配置登录（浏览器手动登录，兜底）")
     print("  python caimogu_signin.py --set-ai   设置 Key、接口地址与模型")
+    print("  python caimogu_signin.py --set-creds 设置自动登录的账号密码")
+    print("  python caimogu_signin.py --clear-creds 删除保存的登录凭证")
     print("  python caimogu_signin.py --test     测试评论生成效果")
     print("  python caimogu_signin.py --help     显示帮助")
     if getattr(sys, "frozen", False):
@@ -3474,6 +3782,64 @@ def set_ai_cli():
     except Exception as e:
         print("[错误] 保存失败: %s" % e)
     print()
+    input("按回车键退出...")
+
+
+def set_creds_cli():
+    """设置/更新自动登录用的账号密码（DPAPI 加密存 creds.enc）"""
+    cur_account, _ = load_creds()
+    print("=" * 50)
+    print("  设置自动登录凭证（账号密码）")
+    print("=" * 50)
+    print()
+    print("用途：登录令牌到期时，程序自动用这对账号密码重新登录，")
+    print("      不用你每次手动扫码。")
+    print()
+    if cur_account:
+        print("当前已保存账号: %s" % cur_account)
+    else:
+        print("当前尚未保存凭证。")
+    print()
+    print("请使用采蘑菇的账号密码登录方式（手机号/账号 + 密码）。")
+    print("密码输入时会显示在屏幕上（和设置 API Key 一致）。")
+    account = input("账号: ").strip()
+    if not account:
+        print("账号为空，已取消。")
+        input("按回车键退出...")
+        return
+    password = input("密码: ")
+    if not password:
+        print("密码为空，已取消。")
+        input("按回车键退出...")
+        return
+
+    try:
+        save_creds(account, password)
+        print()
+        print("[成功] 凭证已加密保存到: %s" % PATHS["creds_enc"])
+        print("       仅当前 Windows 用户可以解密，换用户/换机器均无效。")
+        print()
+        print("提示：站点登录令牌固定 7 天且不会因使用而续期。")
+        print("      保存凭证后，令牌过期或剩余 %d 天内时会自动重登。"
+              % AUTO_LOGIN_THRESHOLD_DAYS)
+    except Exception as e:
+        print("[错误] 保存失败: %s" % e)
+    print()
+    input("按回车键退出...")
+
+
+def clear_creds_cli():
+    """删除保存的登录凭证"""
+    if not has_creds():
+        print("当前没有保存登录凭证。")
+        input("按回车键退出...")
+        return
+    confirm = input("确定删除已保存的账号密码？(y/N): ").strip().lower()
+    if confirm == "y":
+        clear_creds()
+        print("[成功] 已删除保存的登录凭证")
+    else:
+        print("已取消")
     input("按回车键退出...")
 
 
@@ -3683,7 +4049,7 @@ class CaimoguGUI:
             bar.grid_columnconfigure(i, weight=1, uniform="btn")
         items = [
             ("signin", "立即签到", self._start_signin),
-            ("login", "配置登录", self._start_login),
+            ("login", "登录设置", self._open_login_dialog),
             ("ai", "设置 AI", self._open_ai_dialog),
             ("test", "测试评论", self._start_test),
             ("auto", "开机自启", self._toggle_autostart),
@@ -3789,7 +4155,15 @@ class CaimoguGUI:
             exp = token_expiry_text()
             parts.append("登录：已配置" + (("（令牌至 %s）" % exp) if exp else ""))
         else:
-            parts.append("登录：未配置，请先点【配置登录】")
+            parts.append("登录：未配置，请先点【登录设置】")
+        try:
+            if has_creds():
+                acc, _ = load_creds()
+                parts.append("自动重登：已配置账号密码（%s）" % acc)
+            else:
+                parts.append("自动重登：未配置（令牌到期需手动登录）")
+        except Exception:
+            pass
         parts.append("每日回复：%s 条" % cfg.get("reply_count", 3))
         try:
             ai = "已启用" if get_api_key(cfg) else "未启用（模板模式）"
@@ -3848,8 +4222,104 @@ class CaimoguGUI:
     def _start_test(self):
         self._run_worker("评论测试", show_test_comments)
 
-    def _start_login(self):
-        self._run_worker("配置登录", self._login_worker)
+    def _open_login_dialog(self):
+        """登录设置：主路径是账号密码自动登录，浏览器手动登录降级为兜底入口"""
+        ctk = self.ctk
+        win = ctk.CTkToplevel(self.root)
+        win.title("登录设置")
+        win.geometry("500x430")
+        win.transient(self.root)
+        win.grab_set()
+
+        ctk.CTkLabel(win, text="登录设置",
+                     font=ctk.CTkFont(size=18, weight="bold")).pack(pady=(18, 6))
+        cur_account, _ = load_creds()
+        state = "已保存账号：%s" % cur_account if cur_account else "尚未保存账号密码"
+        ctk.CTkLabel(win, text=state,
+                     font=ctk.CTkFont(size=12),
+                     text_color="gray60").pack()
+
+        form = ctk.CTkFrame(win, fg_color="transparent")
+        form.pack(fill="both", expand=True, padx=28, pady=10)
+        ctk.CTkLabel(form, text="账号（采蘑菇账号/手机号）",
+                     font=ctk.CTkFont(size=13),
+                     anchor="w").pack(fill="x", pady=(10, 2))
+        e_acc = ctk.CTkEntry(form, font=ctk.CTkFont(size=13))
+        e_acc.insert(0, cur_account)
+        e_acc.pack(fill="x")
+        ctk.CTkLabel(form, text="密码（留空表示保持不变）",
+                     font=ctk.CTkFont(size=13),
+                     anchor="w").pack(fill="x", pady=(10, 2))
+        e_pwd = ctk.CTkEntry(form, show="*", font=ctk.CTkFont(size=13))
+        e_pwd.pack(fill="x")
+
+        ctk.CTkLabel(
+            form,
+            text="保存后令牌到期（或剩余 %d 天内）会自动重新登录。"
+                 "账号密码用 Windows DPAPI 加密存 creds.enc。"
+                 % AUTO_LOGIN_THRESHOLD_DAYS,
+            font=ctk.CTkFont(size=11), text_color="gray60",
+            justify="left", anchor="w", wraplength=440).pack(fill="x", pady=(12, 0))
+
+        def save():
+            account = e_acc.get().strip()
+            password = e_pwd.get()
+            if not account:
+                self._gui_log("[错误] 账号为空，未保存")
+                return
+            try:
+                if password:
+                    save_creds(account, password)
+                elif not has_creds():
+                    self._gui_log("[错误] 尚未保存过密码，请填写密码")
+                    return
+                elif load_creds()[0] != account:
+                    self._gui_log("[错误] 修改账号必须同时填密码")
+                    return
+                else:
+                    save_creds(account, load_creds()[1])
+                self._gui_log("[成功] 自动登录凭证已加密保存")
+                self._refresh_status()
+                win.destroy()
+            except Exception as ex:
+                self._gui_log("[错误] 凭证保存失败：%s" % ex)
+
+        def clear():
+            if not has_creds():
+                self._gui_log("当前没有保存登录凭证")
+                return
+            clear_creds()
+            self._gui_log("[成功] 已删除保存的登录凭证")
+            self._refresh_status()
+            win.destroy()
+
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill="x", padx=28, pady=(4, 16))
+        ctk.CTkButton(btns, text="保存", width=110, height=34,
+                      command=save).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btns, text="删除凭证", width=110, height=34,
+                      fg_color="#8b3a3a", hover_color="#a34545",
+                      command=clear).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btns, text="取消", width=90, height=34,
+                      fg_color="transparent", border_width=1,
+                      command=win.destroy).pack(side="left")
+
+        ctk.CTkLabel(
+            win,
+            text="账号还没设过密码？只能用微信/扫码登录？"
+                 "先用下面的浏览器手动登录兜底，再尽快去网站补个密码。",
+            font=ctk.CTkFont(size=11), text_color="gray60",
+            justify="left", anchor="w", wraplength=440).pack(
+                fill="x", padx=28, pady=(0, 6))
+        ctk.CTkButton(win, text="改用浏览器手动登录（兜底）", width=220, height=32,
+                      fg_color="transparent", border_width=1,
+                      text_color="gray70",
+                      command=lambda: (win.destroy(),
+                                       self._open_browser_login())).pack(pady=(0, 16))
+
+    def _open_browser_login(self):
+        """兜底路径：打开浏览器让用户手动登录（账号没设密码时用）"""
+        self._run_worker("浏览器手动登录", self._login_worker)
 
     def _login_worker(self):
         from playwright.sync_api import sync_playwright
@@ -3863,6 +4333,8 @@ class CaimoguGUI:
                 self._after(0, self._show_login_save_mode)
                 self._gui_log("浏览器已打开登录页，请手动登录（手机号/微信/Apple 均可）")
                 self._gui_log("登录成功后，点击本窗口中的【已登录，保存状态】按钮")
+                self._gui_log("提示：这是兜底路径，之后建议在【登录设置】里补上账号密码，"
+                              "令牌到期就能自动重登")
                 self.login_event.wait()
                 if self._closing:
                     return
@@ -3885,8 +4357,8 @@ class CaimoguGUI:
 
     def _show_login_normal_mode(self):
         b = self.buttons["login"]
-        b.configure(text="配置登录", fg_color=self._button_default_color(),
-                    command=self._start_login)
+        b.configure(text="登录设置", fg_color=self._button_default_color(),
+                    command=self._open_login_dialog)
 
     def _open_ai_dialog(self):
         ctk = self.ctk
@@ -3977,6 +4449,8 @@ def main():
         "--login": setup_login,
         "--setup": setup_login,
         "--set-ai": set_ai_cli,
+        "--set-creds": set_creds_cli,
+        "--clear-creds": clear_creds_cli,
         "--test":  show_test_comments,
         "--help":  show_help,
         "-h":      show_help,

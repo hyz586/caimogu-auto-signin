@@ -1,6 +1,7 @@
 # 敏感文件 - 切勿提交
 auth_state.json
 auth_state.enc
+creds.enc
 api_key.enc
 replied_posts.json
 signin_log.txt

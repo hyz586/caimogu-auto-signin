@@ -5,7 +5,8 @@
 ## 功能
 
 - 自动登录采蘑菇论坛并回复帖子
-- 图形界面（GUI）：配置登录、设置 AI、签到、测试、开机自启一键操作，日志实时滚动
+- 图形界面（GUI）：登录设置、设置 AI、签到、测试、开机自启一键操作，日志实时滚动
+- **自动重登**：保存账号密码后，登录令牌到期（或剩余 3 天内）自动重新登录，不用每 7 天手动扫一次
 - 支持 OpenAI 兼容 API 生成评论，或本地模板模式
 - 自动跳过置顶帖和水帖
 - 防重复机制：同一天多次运行不会重复回复，跨天 30 天内不重复
@@ -22,11 +23,13 @@
 
 推荐使用图形界面（exe 版双击即开；源码版运行 `python caimogu_signin.py --gui`）：
 
-1. 点击【配置登录】，在弹出的浏览器中手动登录采蘑菇论坛，登录完成后回到窗口。
+1. 点击【登录设置】，填入采蘑菇账号和密码保存（密码用 Windows DPAPI 加密存 creds.enc）。令牌到期或剩余 3 天内会自动重新登录，不用每周手动登一次。
 2. 点击【设置 AI】，填入 Key、接口地址和模型；不使用 AI 可跳过。
 3. 点击【测试评论】预览评论生成效果，这一步不会实际发帖。
 4. 点击【立即签到】执行自动签到，窗口下方实时滚动运行日志。
 5. 点击【开机自启】开启后，开机时自动在后台完成签到，不弹窗口。
+
+账号还没设过密码、只能用微信/扫码登录时，【登录设置】对话框底部有「改用浏览器手动登录（兜底）」按钮可以临时救急；之后建议尽快去网站补个密码，让自动重登能生效。
 
 以上操作也都可以用命令行完成，见下文。
 
@@ -50,12 +53,43 @@ playwright install chromium
 ```powershell
 python caimogu_signin.py             # 执行自动签到
 python caimogu_signin.py --gui       # 启动图形界面
-python caimogu_signin.py --login     # 配置登录
+python caimogu_signin.py --login     # 配置登录（浏览器手动登录，兜底）
+python caimogu_signin.py --set-creds # 设置自动登录的账号密码
+python caimogu_signin.py --clear-creds # 删除保存的登录凭证
 python caimogu_signin.py --set-ai    # 设置 Key、接口地址与模型
 python caimogu_signin.py --test      # 测试评论生成效果，不会实际发帖
 python caimogu_signin.py --auto      # 后台静默签到（开机自启调用）
 python caimogu_signin.py --help      # 显示帮助
 ```
+
+### 自动重登（V3.7.0）
+
+站点下发的登录令牌有效期固定约 7 天，且**不会因为每天签到而滚动续期**，所以过期后必须重新登录。配置一次账号密码即可免去每周手动登录：
+
+```powershell
+python caimogu_signin.py --set-creds
+```
+
+之后每次运行签到前，程序会自动检查令牌状态：
+
+| 令牌状态 | 行为 |
+|----------|------|
+| 已过期 | 自动用保存的账号密码登录，成功后继续签到 |
+| 剩余 ≤ 3 天 | 提前自动登录，换一个新令牌，避免"到期当天才发现" |
+| 剩余 > 3 天 | 正常签到，不动账号密码 |
+
+账号密码用 Windows DPAPI 加密存到 `creds.enc`，与 `api_key.enc` 同一套机制，只对当前 Windows 用户可解，**绝不会明文写进 `config.json`**。删除凭证：
+
+```powershell
+python caimogu_signin.py --clear-creds
+```
+
+安全约束（有意为之，避免触发站点风控）：
+
+- 单次运行最多自动登录一次，绝不循环重试
+- 登录页出现图形验证码立即停手，转为人工登录
+- 登录被拒（如密码错误）只报告站点原文，不反复尝试
+- 自动登录失败时弹窗提示，并引导用【登录设置】手动处理
 
 ## 配置说明
 
@@ -146,7 +180,7 @@ DeepSeek 官方示例：
 | `config.json` | 配置文件 |
 | `requirements.txt` | Python 依赖 |
 | `打开主界面.bat` | 启动图形界面 |
-| `test_v33.py` / `test_v36.py` | 离线验收测试（不访问网络） |
+| `test_v33.py` / `test_v36.py` / `test_v37.py` | 离线验收测试（不访问网络） |
 | `cmg-debug.spec` | exe 打包调试配置 |
 
 运行生成的数据：
@@ -155,6 +189,7 @@ DeepSeek 官方示例：
 |------|------|
 | `auth_state.enc` | 加密登录状态，请勿分享 |
 | `api_key.enc` | 加密 API Key |
+| `creds.enc` | 加密的自动登录账号密码（`--set-creds` 生成），请勿分享 |
 | `replied_posts.json` | 回复记录与执行详情 |
 | `signin_log.txt` | 签到日志 |
 | `daily_report.json` | 每日签到报告 |
@@ -164,7 +199,7 @@ DeepSeek 官方示例：
 
 **登录状态失效怎么办？**
 
-在图形界面点【配置登录】重新登录，或运行 `python caimogu_signin.py --login`。
+已配置账号密码（`--set-creds`）时程序会自动重新登录，一般无需人工介入。没配置或自动登录失败时：在图形界面点【登录设置】保存账号密码，或运行 `python caimogu_signin.py --set-creds`。账号没设过密码只能用微信/扫码的话，先在【登录设置】里点「改用浏览器手动登录（兜底）」救急，之后去网站补个密码即可。建议直接 `python caimogu_signin.py --set-creds` 配一次，以后就不用每周手动登录了。
 
 **如何取消开机自启动？**
 
@@ -202,6 +237,9 @@ playwright install chromium
 ## 安全与账号保护
 
 - 登录 Cookie 和 API Key 都使用 Windows DPAPI 加密保存。
+- `--set-creds` 保存的账号密码同样用 Windows DPAPI 加密（`creds.enc`），与 API Key 同级保护，绝不写入 `config.json`。
+- 自动登录只提交到站点官方登录接口，且单次运行最多一次；出现图形验证码立即停止转人工。
+- 账号密码保存在本机有理论上的泄露风险（恶意软件可尝试解密），请自行权衡是否使用；不使用也完全不影响原有手动登录流程。
 - 登录 Cookie 精简为站点功能 Cookie 白名单（`cmg_token`、`CAIMOGU`），第三方广告和统计 Cookie 会被过滤。
 - 加密文件只允许当前 Windows 用户、SYSTEM 和管理员读取。
 - 加密文件绑定当前 Windows 用户和这台电脑，复制到其他电脑或用户后无法解密。
@@ -210,13 +248,22 @@ playwright install chromium
 
 ## Windows 免安装版
 
-不使用 Python 的用户直接双击 `caimogu-auto-signin.exe` 打开图形界面，按界面按钮操作即可（首次使用：配置登录 → 设置 AI（可选）→ 立即签到）。
+不使用 Python 的用户直接双击 `caimogu-auto-signin.exe` 打开图形界面，按界面按钮操作即可（首次使用：登录设置 → 设置 AI（可选）→ 立即签到）。
 
 在 exe 所在目录放置 `打赏二维码.png`，界面右上角会显示收款码。
 
-命令行参数在 exe 上同样可用（`--login`、`--set-ai`、`--test`、`--auto` 等）。
+命令行参数在 exe 上同样可用（`--login`、`--set-creds`、`--clear-creds`、`--set-ai`、`--test`、`--auto` 等）。
 
 ## 更新记录
+
+### V3.7.0
+
+- 新增账号密码自动重登：`--set-creds` 保存凭证（DPAPI 加密存 `creds.enc`），令牌过期或剩余 ≤ 3 天时自动重新登录，不用每周手动登录。
+- 签到前的登录预检与签到中的服务端校验失败，都会先尝试一次自动登录再决定是否转人工。
+- 自动登录安全约束：单次运行最多一次、出现图形验证码立即停手、被拒只报告站点原文。
+- 新增 `--clear-creds` 删除凭证；GUI 状态栏显示自动重登是否已配置（含账号）。
+- GUI【登录设置】对话框：保存/删除账号密码为主入口，浏览器手动登录降级为对话框内的兜底按钮。
+- 新增 `test_v37.py` 离线验收测试（48 项，不访问网络）。
 
 ### V3.6.0（2026-09-20）
 
