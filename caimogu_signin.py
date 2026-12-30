@@ -41,7 +41,7 @@ except ImportError:
 #  1. 路径与常量
 # ============================================================
 
-VERSION = "3.7.0"
+VERSION = "3.7.1"
 
 if getattr(sys, "frozen", False):
     SCRIPT_DIR = Path(sys.executable).parent.absolute()
@@ -325,6 +325,17 @@ def get_api_key(config=None):
 
 def save_auth_state(state):
     sanitized = sanitize_storage_state(state)
+    new_names = {c.get("name") for c in sanitized.get("cookies", [])
+                 if isinstance(c, dict)}
+    if "cmg_token" not in new_names and PATHS["auth_enc"].exists():
+        # 防御：会话失效被服务端清空 Cookie 时，避免用空登录态洗白本地仍有令牌的文件
+        old = load_auth_state() or {}
+        old_names = {c.get("name") for c in old.get("cookies", [])
+                     if isinstance(c, dict)}
+        if "cmg_token" in old_names:
+            logging.getLogger("caimogu").warning(
+                "新登录状态缺少 cmg_token，已拒绝覆盖现有 auth_state.enc")
+            return False
     _secure_write_bytes(
         PATHS["auth_enc"],
         json.dumps(sanitized, ensure_ascii=False).encode("utf-8"),
@@ -334,6 +345,7 @@ def save_auth_state(state):
             PATHS["auth"].unlink()
     except Exception:
         pass
+    return True
 
 
 def load_auth_state():
@@ -438,10 +450,25 @@ def _rename_legacy_ai_keys(config):
         except Exception as e:
             logging.getLogger("caimogu").warning("旧键名迁移保存失败: %s", e)
 
-# 免安装版优先使用程序目录旁边的 Playwright 浏览器
-_browsers_dir = SCRIPT_DIR / "playwright-browsers"
-if _browsers_dir.exists():
-    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(_browsers_dir))
+# 免安装版优先使用程序目录旁边的 Playwright 浏览器；
+# 否则显式指向系统 ms-playwright 缓存目录——Playwright>=1.62 在 PyInstaller
+# frozen 模式下会 setdefault("PLAYWRIGHT_BROWSERS_PATH", "0")，导致去 _MEI
+# 临时目录的 package/.local-browsers 找 chrome.exe 而启动失败。
+def _resolve_playwright_browsers_dir():
+    local_appdata = os.environ.get(
+        "LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))
+    for cand in (SCRIPT_DIR / "playwright-browsers",
+                 Path(local_appdata) / "ms-playwright"):
+        try:
+            if cand.is_dir() and any(cand.glob("chromium-*")):
+                return cand
+        except OSError:
+            continue
+    return None
+
+_playwright_browsers_dir = _resolve_playwright_browsers_dir()
+if _playwright_browsers_dir is not None:
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_playwright_browsers_dir)
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -928,7 +955,8 @@ def page_url_is_user_settings(page_url):
     if not page_url:
         return False
     url_lower = page_url.lower()
-    return "/user/setting" in url_lower and "login" not in url_lower
+    return ("/user/my/setting" in url_lower or "/user/setting" in url_lower) \
+        and "login" not in url_lower
 
 
 def editor_text_matches(actual, expected):
@@ -2068,7 +2096,17 @@ def get_text(page, selectors, limit=500):
 
 def create_context(playwright, *, headless=True, storage_state=None):
     """创建浏览器上下文，返回 (browser, context)"""
-    browser = playwright.chromium.launch(headless=headless)
+    try:
+        browser = playwright.chromium.launch(headless=headless)
+    except Exception as e:
+        # 兜底：默认 Chromium 缺失（如缓存被清理）时回退系统 Edge，避免彻底打不开浏览器
+        if "Executable doesn't exist" in str(e) or "executable" in str(e).lower():
+            logging.getLogger("caimogu").warning(
+                "默认 Chromium 启动失败，回退使用系统 Edge: %s", e)
+            browser = playwright.chromium.launch(
+                headless=headless, channel="msedge")
+        else:
+            raise
     context = browser.new_context(
         viewport=random.choice(VIEWPORT_SIZES),
         user_agent=random.choice(USER_AGENTS),
@@ -3282,10 +3320,17 @@ def check_token_expiry_local(state):
 def check_login_status(page, logger, auth_state=None):
     """检查登录状态是否有效"""
     state = auth_state if auth_state is not None else load_auth_state()
-    # 先检查 cmg_token 是否已过期（V3.6.0 起复用本地预检函数）
-    tk_status, exp_time = check_token_expiry_local(state)
-    if tk_status == "expired":
-        logger.error("登录令牌(cmg_token)已于 %s 过期", exp_time.strftime('%Y-%m-%d %H:%M'))
+    # 以浏览器上下文里实际的 Cookie 为准（防止传入的旧 state 与 context 不一致）
+    try:
+        ctx_cookies = page.context.cookies("https://www.caimogu.cc")
+    except Exception:
+        ctx_cookies = (state or {}).get("cookies", [])
+    tk_status, exp_time = check_token_expiry_local({"cookies": ctx_cookies})
+    if tk_status != "ok":
+        if tk_status == "expired" and exp_time is not None:
+            logger.error("登录令牌(cmg_token)已于 %s 过期", exp_time.strftime('%Y-%m-%d %H:%M'))
+        else:
+            logger.warning("浏览器上下文中不存在 cmg_token，判定未登录")
         return False
     if tk_status == "ok" and exp_time:
         days_left = (exp_time - datetime.now()).days
@@ -3294,28 +3339,36 @@ def check_login_status(page, logger, auth_state=None):
         logger.info("登录令牌有效期至: %s", exp_time.strftime('%Y-%m-%d %H:%M'))
 
     try:
-        # 个人中心只有登录后能正常访问；未登录通常会被重定向到登录页。
-        settings_url = "https://www.caimogu.cc/user/setting.html"
+        # 站点真实设置页是 /user/my/setting.html（旧地址 /user/setting.html 恒返回
+        # 「访问页面不存在」，且未登录也不会跳转 URL，必须检查页面正文内容）。
+        settings_url = "https://www.caimogu.cc/user/my/setting.html"
         if not goto_with_retry(page, settings_url, logger, timeout=30000):
             logger.error("个人中心页面加载失败，无法确认登录状态")
             return False
-        page.wait_for_timeout(1000)
 
         current_url = getattr(page, "url", "")
         if not page_url_is_user_settings(current_url):
             logger.warning("个人中心未正常打开，当前 URL: %s", current_url)
             return False
 
-        # 再排除页面上仍残留登录入口的情况，作为辅助判断。
-        login_links = page.query_selector_all(SELECTORS["login_link"])
-        for link in login_links:
+        # 轮询等待前端异步渲染出个人资料或明确的未登录提示（最多 10 秒）
+        body_text = ""
+        deadline = time.time() + 10
+        while time.time() < deadline:
             try:
-                text = link.inner_text()
-                if "登录" in text or "登陆" in text:
-                    logger.warning("个人中心页面仍存在登录入口")
-                    return False
+                body_text = page.inner_text("body") or ""
             except Exception:
-                continue
+                body_text = ""
+            if any(k in body_text for k in ("个人资料", "用户信息不存在", "访问页面不存在")):
+                break
+            page.wait_for_timeout(500)
+
+        if "用户信息不存在" in body_text or "访问页面不存在" in body_text:
+            logger.warning("个人中心返回未登录/无效页提示，判定登录已失效")
+            return False
+        if "个人资料" not in body_text and "个人中心" not in body_text:
+            logger.warning("个人中心资料未加载出来，判定登录态不可靠: %s", body_text[:80])
+            return False
 
         logger.info("已通过个人中心确认登录状态有效")
         return True
@@ -3390,9 +3443,20 @@ def run_signin():
     logger.info("=" * 50)
 
     if not has_auth_state():
-        logger.error("未找到登录状态文件！请先配置登录。")
-        logger.error("请运行: python caimogu_signin.py --set-creds 保存账号密码")
-        return
+        # 有账号密码凭证时直接自动登录生成登录态，不再要求先手动登录过一次
+        if has_creds():
+            logger.info("未找到登录状态文件，但已保存账号密码，尝试自动登录...")
+            try:
+                if try_auto_login(logger, config, "未找到本地登录状态文件"):
+                    logger.info("自动登录成功，已生成登录状态文件")
+            except Exception as e:
+                logger.warning("自动登录异常: %s", e)
+        if not has_auth_state():
+            logger.error("未找到登录状态文件，且自动登录未成功！")
+            logger.error("请点【登录设置】确认账号密码，或用浏览器手动登录（%s）", _relogin_hint())
+            show_notification("采蘑菇签到失败",
+                              "未找到登录状态，自动登录未成功。\n\n" + _relogin_hint())
+            return
 
     # V3.6.0：本地预检令牌，已过期则直接退出，不再白启动浏览器（省约 40 秒）；
     # 临期（≤2 天）则弹窗提醒，每天一次。
@@ -3407,6 +3471,10 @@ def run_signin():
             logger.error("登录令牌(cmg_token)已于 %s 过期", tk_exp.strftime('%Y-%m-%d %H:%M'))
             auto_login_needed = True
             auto_login_reason = "令牌已过期"
+        elif tk_status == "no_token" and has_creds():
+            logger.warning("本地登录状态缺少 cmg_token，尝试账号密码自动重登")
+            auto_login_needed = True
+            auto_login_reason = "本地缺少登录令牌"
         elif tk_status == "ok" and tk_exp:
             days_left = (tk_exp - datetime.now()).days
             maybe_remind_token_expiry(tk_exp, logger)
@@ -3530,6 +3598,7 @@ def _run_signin_locked(logger, config, reply_count, headless, already_count, rem
             replied_history = get_replied_history()
             unknown_posts = get_unknown_posts()
             auth_expired = False
+            auth_relogin_tried = False
             for i, post in enumerate(posts):
                 if success_count >= reply_count:
                     break
@@ -3611,9 +3680,31 @@ def _run_signin_locked(logger, config, reply_count, headless, already_count, rem
                     prior_attempts=prior_attempts, previous_status=prior_status)
 
                 if result == "AUTH_EXPIRED":
-                    logger.error("登录已过期，帖子已转入待验证；请运行 --set-creds 保存账号密码后再次签到")
-                    # reply_to_post 内已通过 mark_pending_verify 落盘，这里同步本地缓存
+                    # reply_to_post 内已通过 mark_pending_verify 落盘，这里同步本地缓存；
+                    # 若已保存账号密码，单次运行允许自动重登一次后继续剩余签到
                     unknown_posts = get_unknown_posts()
+                    if not auth_relogin_tried and has_creds():
+                        auth_relogin_tried = True
+                        logger.warning("服务端在回帖时判定未登录，尝试用已保存的账号密码自动重登...")
+                        account, password = load_creds()
+                        try:
+                            ok, msg = auto_login(context, account, password, logger)
+                        except Exception as e:
+                            ok, msg = False, "exception: %s" % e
+                        if ok:
+                            state = context.storage_state()
+                            save_auth_state(state)
+                            logger.info("自动重登成功，已保存新登录态，继续本次签到")
+                            try:
+                                page.close()
+                            except Exception:
+                                pass
+                            page = context.new_page()
+                            auth_state = state
+                            login_ok = True
+                            continue
+                        logger.error("自动重登未成功（%s）", msg)
+                    logger.error("登录已过期，帖子已转入待验证；%s", _relogin_hint())
                     auth_expired = True
                     break
                 elif result == "SUCCESS":

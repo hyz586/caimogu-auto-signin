@@ -256,6 +256,13 @@ playwright install chromium
 
 ## 更新记录
 
+### V3.7.1（2026-12-30）
+
+- 修复登录态误判导致 Cookie 被清空覆盖的问题：站点个人中心真实地址为 `/user/my/setting.html`，旧地址 `/user/setting.html` 未登录也不跳转 URL，现改为同时校验浏览器内 `cmg_token` 与页面个人资料内容。
+- 防止空登录态覆盖有效 `auth_state.enc`：新状态缺少 `cmg_token` 时拒绝覆盖已有登录文件。
+- 自动登录兜底补全：本地无 `auth_state.enc` 或缺少 `cmg_token` 但已保存账号密码时，先自动登录再签到；回帖被服务端判定未登录（`AUTH_EXPIRED`）时自动重登一次并继续签到。
+- 修复 PyInstaller 打包版浏览器路径：Playwright 新版在 frozen 模式默认 `PLAYWRIGHT_BROWSERS_PATH=0` 会去临时目录找浏览器，现显式优先使用程序旁 `playwright-browsers` 或系统 `ms-playwright` 目录，并在 Chromium 缺失时回退系统 Edge。
+
 ### V3.7.0
 
 - 新增账号密码自动重登：`--set-creds` 保存凭证（DPAPI 加密存 `creds.enc`），令牌过期或剩余 ≤ 3 天时自动重新登录，不用每周手动登录。
